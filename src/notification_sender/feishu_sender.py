@@ -17,7 +17,8 @@ import threading
 import time
 import uuid as uuid_mod
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -79,6 +80,40 @@ _WEBHOOK_SEND_TIMEOUT_SECONDS = 30
 
 # Sentinel for "client not yet initialised".
 _NO_CLIENT = object()
+
+
+def build_feishu_summary_card(
+    rows: List[Dict[str, str]], title: str, web_url: Optional[str] = None,
+    *, language: str = "zh",
+) -> Dict[str, Any]:
+    """Build a paginated Card 2.0 table; row values are plain text."""
+    labels = {
+        "zh": ("股票", "简短结论", "查看完整报告（网页）"),
+        "en": ("Stock", "Summary", "Open full reports"),
+        "ko": ("종목", "간단한 결론", "전체 보고서 보기"),
+    }.get(language, ("股票", "简短结论", "查看完整报告（网页）"))
+    elements: List[Dict[str, Any]] = [{
+        "tag": "table", "page_size": 10, "row_height": "auto",
+        "header_style": {"bold": True, "background_style": "grey"},
+        "columns": [
+            {"name": "stock", "display_name": labels[0], "data_type": "text", "width": "35%"},
+            {"name": "summary", "display_name": labels[1], "data_type": "text", "width": "65%"},
+        ],
+        "rows": rows,
+    }]
+    if web_url:
+        parsed = urlsplit(web_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Report web URL must be an HTTP(S) URL without credentials")
+        safe_url = quote(web_url, safe="/:?&=#%+@")
+        elements.append({
+            "tag": "markdown", "content": f"[{labels[2]}]({safe_url})", "text_size": "notation",
+        })
+    return {
+        "schema": "2.0", "config": {"width_mode": "fill"},
+        "header": {"title": {"tag": "plain_text", "content": title}, "template": "blue"},
+        "body": {"elements": elements},
+    }
 
 
 class FeishuSender:
@@ -358,6 +393,49 @@ class FeishuSender:
     # Public API
     # ------------------------------------------------------------------
 
+    def send_feishu_table(
+        self, rows: List[Dict[str, str]], title: str,
+        web_url: Optional[str] = None, *, language: str = "zh",
+    ) -> bool:
+        """Send all rows in native tables, splitting only for the byte budget."""
+        if not rows:
+            return False
+        title = self._apply_keyword_prefix(title)
+        chunks: List[List[Dict[str, str]]] = []
+        current: List[Dict[str, str]] = []
+        for row in rows:
+            candidate = current + [row]
+            budget_title = title if len(rows) == 1 else f"{title} ({len(rows)}/{len(rows)})"
+            card = build_feishu_summary_card(candidate, budget_title, web_url, language=language)
+            if len(json.dumps(card, ensure_ascii=False).encode("utf-8")) > self._feishu_max_bytes:
+                if not current:
+                    logger.error("Feishu table byte budget is too small for one row")
+                    return False
+                chunks.append(current)
+                current = [row]
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        client = None if self._feishu_url else self._ensure_app_client()
+        if not self._feishu_url and client is None:
+            return False
+        success = True
+        for index, chunk in enumerate(chunks):
+            card_title = title if len(chunks) == 1 else f"{title} ({index + 1}/{len(chunks)})"
+            card = build_feishu_summary_card(chunk, card_title, web_url, language=language)
+            if len(json.dumps(card, ensure_ascii=False).encode("utf-8")) > self._feishu_max_bytes:
+                logger.error("Feishu table exceeds the configured byte budget")
+                return False
+            if self._feishu_url:
+                sent = self._post_feishu_payload({"msg_type": "interactive", "card": card})
+            else:
+                sent = self._app_send_raw(client, "interactive", json.dumps(card, ensure_ascii=False))
+            success = bool(sent) and success
+            if index + 1 < len(chunks):
+                time.sleep(1)
+        return success
+
     def send_to_feishu(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
         """
         Push a message to Feishu.
@@ -590,55 +668,58 @@ class FeishuSender:
                 time.sleep(1)
         return success_count == total_chunks
 
+    def _post_feishu_payload(
+        self, payload: Dict[str, Any], *, timeout_seconds: Optional[float] = None,
+    ) -> bool:
+        """Post one webhook payload with the shared signing and TLS settings."""
+        security_fields = self._build_security_fields()
+        request_payload = dict(payload)
+        request_payload.update(security_fields)
+        try:
+            response = requests.post(
+                self._feishu_url,
+                json=request_payload,
+                timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
+                verify=self._webhook_verify_ssl,
+            )
+        except (requests.exceptions.ConnectionError,
+                 requests.exceptions.Timeout,
+                 requests.exceptions.RequestException) as e:
+            logger.error("飞书 Webhook 网络请求异常: %s", e)
+            return False
+        if response.status_code == 200:
+            try:
+                result = response.json()
+            except (ValueError, AttributeError):
+                logger.error("飞书 Webhook 返回非 JSON 响应: %s", response.text[:200])
+                return False
+            if not isinstance(result, dict):
+                logger.error("飞书 Webhook 返回非预期格式: %s", type(result).__name__)
+                return False
+            code = result.get("code") if "code" in result else result.get("StatusCode")
+            if code == 0:
+                logger.info("飞书 Webhook 消息发送成功")
+                return True
+            logger.error(
+                "飞书 Webhook 返回错误 [code=%s]: %s",
+                code,
+                result.get("msg") or result.get("StatusMessage", "未知错误"),
+            )
+            return False
+        logger.error("飞书 Webhook 请求失败: HTTP %d", response.status_code)
+        return False
+
+
     def _send_feishu_message(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
         """Send a single Feishu webhook message (interactive card, fallback text)."""
         prepared_content = self._apply_keyword_prefix(content)
-        security_fields = self._build_security_fields()
-
-        def _post_payload(payload: Dict[str, Any]) -> bool:
-            request_payload = dict(payload)
-            request_payload.update(security_fields)
-            try:
-                response = requests.post(
-                    self._feishu_url,
-                    json=request_payload,
-                    timeout=timeout_seconds or _WEBHOOK_SEND_TIMEOUT_SECONDS,
-                    verify=self._webhook_verify_ssl,
-                )
-            except (requests.exceptions.ConnectionError,
-                     requests.exceptions.Timeout,
-                     requests.exceptions.RequestException) as e:
-                logger.error("飞书 Webhook 网络请求异常: %s", e)
-                return False
-            if response.status_code == 200:
-                try:
-                    result = response.json()
-                except (ValueError, AttributeError):
-                    logger.error("飞书 Webhook 返回非 JSON 响应: %s", response.text[:200])
-                    return False
-                if not isinstance(result, dict):
-                    logger.error("飞书 Webhook 返回非预期格式: %s", type(result).__name__)
-                    return False
-                code = result.get("code") if "code" in result else result.get("StatusCode")
-                if code == 0:
-                    logger.info("飞书 Webhook 消息发送成功")
-                    return True
-                logger.error(
-                    "飞书 Webhook 返回错误 [code=%s]: %s",
-                    code,
-                    result.get("msg") or result.get("StatusMessage", "未知错误"),
-                )
-                return False
-            logger.error("飞书 Webhook 请求失败: HTTP %d", response.status_code)
-            return False
-
         card_payload = {"msg_type": "interactive", "card": self._build_card_body(prepared_content)}
 
-        if _post_payload(card_payload):
+        if self._post_feishu_payload(card_payload, timeout_seconds=timeout_seconds):
             return True
 
         text_payload = {
             "msg_type": "text",
             "content": {"text": prepared_content},
         }
-        return _post_payload(text_payload)
+        return self._post_feishu_payload(text_payload, timeout_seconds=timeout_seconds)

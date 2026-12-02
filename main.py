@@ -1286,7 +1286,17 @@ def run_full_analysis(
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
-                    if pipeline.notifier.send(combined_content, email_send_to_all=True, route_type="report"):
+                    structured_payload = None
+                    if getattr(config, "feishu_stock_report_format", "full") == "table":
+                        structured_payload = {
+                            "stock_results": [result.to_dict() for result in results],
+                            "expected_codes": stock_codes,
+                            "market_report": f"# 📈 大盘复盘\n\n{market_report}" if market_report else None,
+                        }
+                    if pipeline.notifier.send(
+                        combined_content, email_send_to_all=True, route_type="report",
+                        structured_payload=structured_payload,
+                    ):
                         logger.info("已合并推送（个股+大盘复盘）")
                     else:
                         logger.warning("合并推送失败")

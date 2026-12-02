@@ -1,0 +1,1 @@
+../../../.claude/skills/integrate-latest-version/SKILL.md

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 from enum import Enum
@@ -1816,6 +1816,44 @@ class NotificationService(
 
         return content
 
+    def send_feishu_summary_table(
+        self, results: List[AnalysisResult], *, expected_codes: Optional[List[str]] = None,
+    ) -> bool:
+        """Send one short stock conclusion per row; preserve incomplete targets."""
+        language = self._get_report_language(results)
+        texts = {
+            "zh": ("股票分析简表", "分析失败", "分析未完成"),
+            "en": ("Stock analysis summary", "Analysis failed", "Analysis incomplete"),
+            "ko": ("종목 분석 요약", "분석 실패", "분석 미완료"),
+        }[language]
+        by_code = {str(r.code): r for r in results}
+        codes = list(dict.fromkeys(expected_codes if expected_codes is not None else by_code))
+        rows = []
+        for code in codes:
+            result = by_code.get(code)
+            if result is None:
+                rows.append({"stock": code, "summary": texts[2]})
+                continue
+            name = get_localized_stock_name(result.name, result.code, language)
+            stock = " ".join(str(name).split())[:40] + f" ({code})"
+            if not result.success:
+                summary = texts[1]
+            else:
+                advice, _, _ = self._get_signal_level(result)
+                dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
+                core = dashboard.get("core_conclusion") or {}
+                conclusion = core.get("one_sentence") if isinstance(core, dict) else None
+                conclusion = conclusion or result.analysis_summary or ""
+                conclusion = " ".join(str(conclusion).split())
+                if len(conclusion) > 64:
+                    conclusion = conclusion[:63] + "…"
+                summary = f"{advice}：{conclusion}" if conclusion else advice
+            rows.append({"stock": stock, "summary": summary})
+        return self.send_feishu_table(
+            rows, f"{texts[0]} · {datetime.now():%Y-%m-%d %H:%M}",
+            getattr(self._config, "feishu_report_web_url", None), language=language,
+        )
+
     def generate_wechat_summary(self, results: List[AnalysisResult]) -> str:
         """
         生成企业微信精简版日报（控制在4000字符内）
@@ -2584,6 +2622,7 @@ class NotificationService(
         email_stock_codes: Optional[List[str]],
         email_send_to_all: bool,
         route_type: Optional[str] = None,
+        structured_payload: Optional[Dict[str, Any]] = None,
     ) -> bool:
         use_image = self._should_use_image_for_channel(channel, image_bytes)
         sanitized_content = strip_hidden_markdown_metadata(content).strip()
@@ -2592,6 +2631,35 @@ class NotificationService(
                 return self._send_wechat_image(image_bytes)
             return self.send_to_wechat(content)
         if channel == NotificationChannel.FEISHU:
+            if (
+                getattr(self._config, "feishu_stock_report_format", "full") == "table"
+                and route_type == "report"
+                and isinstance(structured_payload, dict)
+                and (
+                    "stock_results" in structured_payload
+                    or (structured_payload.get("code")
+                        and str(structured_payload["code"]).upper() != "MARKET")
+                )
+            ):
+                from src.analyzer import AnalysisResult
+
+                result_fields = {item.name for item in fields(AnalysisResult)}
+                payloads = structured_payload.get("stock_results", [structured_payload])
+                results = [AnalysisResult(**{
+                    key: value for key, value in payload.items() if key in result_fields
+                }) for payload in payloads]
+                market_report = structured_payload.get("market_report")
+                market_sent = True
+                if market_report:
+                    market_sent = self._send_to_static_channel(
+                        channel, market_report, image_bytes=None,
+                        email_stock_codes=None, email_send_to_all=True, route_type=route_type,
+                    )
+                expected_codes = structured_payload.get("expected_codes")
+                stock_sent = True
+                if results or expected_codes:
+                    stock_sent = self.send_feishu_summary_table(results, expected_codes=expected_codes)
+                return market_sent and stock_sent
             if getattr(self, "_feishu_send_as_file", False) and route_type == "report":
                 date_str = datetime.now().strftime('%Y%m%d')
                 filepath = self.save_report_to_file(
@@ -2672,7 +2740,7 @@ class NotificationService(
             severity: 通知严重级别；未设置时按路由类型推断
             dedup_key: 可选稳定去重 key；未设置时使用内容 hash
             cooldown_key: 可选冷却 key；未设置时使用路由/级别默认 key
-            structured_payload: 可选的个股或市场结构化结果，仅用于图片模板精确填充
+            structured_payload: 可选的个股或市场结构化结果，用于图片填充及飞书个股简表
 
         Returns:
             Structured dispatch diagnostics.
@@ -2808,6 +2876,7 @@ class NotificationService(
                     email_stock_codes=email_stock_codes,
                     email_send_to_all=email_send_to_all,
                     route_type=route_type,
+                    structured_payload=structured_payload,
                 )
                 latency_ms = int((time.monotonic() - started_at) * 1000)
 

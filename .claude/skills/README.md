@@ -7,4 +7,11 @@
 - 本目录中的 skill 需要与 `AGENTS.md` 保持一致
 - `.claude/reviews/` 属于本地分析产物，不作为规则真源
 
+## Available Skills
+
+- `/analyze-issue <issue_number>`：分析 issue 的真实性、优先级和处理建议
+- `/analyze-pr <pr_number>`：审查 PR 的必要性、实现、验证和合入风险
+- `/fix-issue <issue_number>`：基于 issue 分析实施修复
+- `/integrate-latest-version [upstream_branch]`：同步原作者仓库，自动解决兼容冲突，并对 breaking 冲突请求确认
+
 如果未来需要兼容其他 agent 目录（如 `.agents/skills/` 或 `.github/skills/`），应先明确单一真源，再通过脚本或镜像同步，而不是手工长期维护多份同义内容。

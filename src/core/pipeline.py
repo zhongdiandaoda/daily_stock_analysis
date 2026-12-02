@@ -3610,7 +3610,8 @@ class StockAnalysisPipeline:
             self._save_local_report(results, report_type)
 
         # 发送通知（单股推送模式下跳过汇总推送，避免重复）
-        if results and send_notification and not dry_run:
+        table_mode = getattr(self.config, 'feishu_stock_report_format', 'full') == 'table'
+        if (results or (table_mode and stock_codes)) and send_notification and not dry_run:
             if single_stock_notify:
                 # 单股推送模式：只保存汇总报告，不再重复推送
                 logger.info("单股推送模式：跳过汇总推送，仅保存报告到本地")
@@ -3620,7 +3621,7 @@ class StockAnalysisPipeline:
                 logger.info("合并推送模式：跳过本次推送，将在个股+大盘复盘后统一发送")
                 self._send_notifications(results, report_type, skip_push=True)
             else:
-                self._send_notifications(results, report_type)
+                self._send_notifications(results, report_type, expected_codes=stock_codes)
         
         return results
 
@@ -3807,6 +3808,7 @@ class StockAnalysisPipeline:
         results: List[AnalysisResult],
         report_type: ReportType = ReportType.SIMPLE,
         skip_push: bool = False,
+        expected_codes: Optional[List[str]] = None,
     ) -> None:
         """
         发送分析结果通知
@@ -4035,6 +4037,10 @@ class StockAnalysisPipeline:
                         continue
                     if channel == NotificationChannel.FEISHU:
                         def _send_feishu_report() -> bool:
+                            if getattr(self.config, "feishu_stock_report_format", "full") == "table":
+                                return self.notifier.send_feishu_summary_table(
+                                    results, expected_codes=expected_codes,
+                                )
                             if getattr(self.notifier, "_feishu_send_as_file", False):
                                 date_str = datetime.now().strftime('%Y%m%d')
                                 filepath = self.notifier.save_report_to_file(

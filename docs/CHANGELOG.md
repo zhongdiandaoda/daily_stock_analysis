@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [文档] 补充盘后观察与选股配置示例、候选日线增强和旧快照时效配置，说明模型排序、数据源限流、新闻日期与回测口径的配置边界及回滚方式。
+- [新功能] 飞书个股报告支持原生分页简表与可配置网页入口，保留完整网页报告及大盘复盘推送，并标明未完成的批次标的。
 
 - [修复] Agent 工具消息内容与工具调用参数序列化不再透传 NaN/±Infinity：`LLMToolAdapter._convert_messages` 序列化前将非有限浮点递归归一化为 `null`，并以 `allow_nan=False` 输出严格 RFC 8259 JSON，避免 LiteLLM 以 `"NaN" is not valid JSON` 拒绝请求（#2471）。
 

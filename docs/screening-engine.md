@@ -40,6 +40,49 @@ SCREENING_EASTMONEY_JITTER_SEC=0.3
 
 路径、缓存、超时和限流项只影响选股链路。`SCREENING_SNAPSHOT_CACHE_TTL_SEC` 默认 300 秒，设为 `0` 可关闭新鲜快照复用。`SCREENING_HOTSPOT_CALL_TIMEOUT_SEC` 的正数值是默认热点 provider 单次板块、成分股或直接详情 fallback 调用的总预算，后续 fallback 和并行成分股源共用同一截止时间，并把剩余时间传入可终止的 AkShare 子进程与 HTTP socket；设为 `0/off/disabled` 只关闭这层总预算，各真实数据源仍保留自身硬超时。`SCREENING_HOTSPOT_SEARCH_TIMEOUT_SEC` 是用户主动新闻搜索的端到端截止时间，缓存 owner 等待、重新竞争和 provider 子进程共享同一个绝对 deadline；`0/off/disabled` 会回退到安全默认值 12 秒，而不是无限等待。完整示例以 `.env.example` 为准。
 
+## 盘后观察与选股配置示例
+
+以下是可选的本地运行配置，适用于控制抓取压力并补充趋势信息；不会改变项目默认值。股票列表由用户维护，建议保留 15–25 个跨行业核心观察标的，其余标的按需手动分析。
+
+```dotenv
+SCHEDULE_ENABLED=true
+SCHEDULE_TIME=18:00
+SCHEDULE_TIMES=18:00
+SCHEDULE_RUN_IMMEDIATELY=false
+MAX_WORKERS=2
+AGENT_MODE=true
+AGENT_ARCH=multi
+AGENT_ORCHESTRATOR_MODE=specialist
+AGENT_SKILL_ROUTING=auto
+AGENT_SKILL_AUTOWEIGHT=true
+SCREENING_ENABLED=true
+DAILY_ENRICH_ENABLED=true
+DAILY_ENRICH_MAX_CANDIDATES=80
+DAILY_LOOKBACK_DAYS=120
+DAILY_FETCH_MAX_WORKERS=1
+DAILY_FETCH_RETRIES=1
+INDUSTRY_PROVIDER=akshare
+SCREENING_SNAPSHOT_CALL_TIMEOUT_SEC=60
+SCREENING_DAILY_CALL_TIMEOUT_SEC=20
+SCREENING_EASTMONEY_MIN_INTERVAL_SEC=1.5
+SCREENING_EASTMONEY_JITTER_SEC=0.5
+SNAPSHOT_FALLBACK_MAX_AGE_HOURS=24
+LLM_JSON_MODE=false
+LLM_MAX_TOKENS=4096
+LLM_TIMEOUT_SEC=120
+NEWS_MAX_AGE_DAYS=3
+BACKTEST_EVAL_WINDOW_DAYS=5
+BACKTEST_MIN_AGE_DAYS=10
+```
+
+`LLM_JSON_MODE=false` 适用于不支持 JSON response format 的模型网关；应根据实际网关验证，增加输出预算本身不能保证空响应问题消失。选股与主流程共享部分 LLM 环境变量。`DAILY_FETCH_RETRIES=1` 表示失败后最多重试一次；限流只约束选股中的东财直连请求，不能保证主分析、行业 provider 或全部第三方工具都不受限流。24 小时旧快照上限可能在周末或数据源中断期间导致选股拒绝旧快照，这是主动限制陈旧数据的取舍。
+
+选股策略由每次请求的 `strategy` 字段或页面选择决定，没有全局默认策略环境变量。趋势质量可选 `momentum_quality`，趋势回踩可选 `shrink_pullback`，资金活跃可选 `capital_heat`，超跌观察可选 `oversold_reversal`；各策略仍遵循自己的估值、涨跌幅、日线和风控过滤，不能保证覆盖所有科技股或急涨标的。行业 provider 失败时，行业分散的可靠性仍取决于实际返回字段，必要时配置 `INDUSTRY_MAP_FILES`。
+
+`NEWS_MAX_AGE_DAYS` 控制支持日期过滤的新闻检索窗口，不会统一排除所有候选上下文中未知日期的新闻。回测最小年龄只是结算等待参数，不改变“观望”标签、同日记录去重或统计分母；结构化信号 Outcome 仍需通过现有评估入口主动执行，以上配置不会新增自动评估任务。
+
+修改运行环境文件后，在无活动分析任务时重启服务，并核对运行配置和选股配置的实际解析值。若变量同时写在容器进程环境中，需按部署方式重建容器以更新进程变量。回滚时恢复调整前的环境文件并重新加载服务；不需要清除已有报告或回测记录。
+
 ## API 契约
 
 | 路径 | 方法 | 行为 |
